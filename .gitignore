@@ -1,0 +1,8 @@
+node_modules
+.env
+/window-products
+
+# Ignore build artifacts
+
+# Ignore files with having name starting with "session"
+session*

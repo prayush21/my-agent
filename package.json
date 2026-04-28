@@ -1,0 +1,35 @@
+{
+  "name": "product-image-agent",
+  "version": "1.0.0",
+  "description": "AI agent pipeline for generating and quality-checking product-in-environment images using Google ADK and Gemini models",
+  "main": "agent.ts",
+  "scripts": {
+    "dev": "adk web",
+    "web": "PORT=8010 npx --no-install adk web --host 127.0.0.1 --port 8010 agent.ts",
+    "web:deploy-like": "PORT=8080 npx --no-install adk web --host 0.0.0.0 --port 8080 agent.ts",
+    "start": "adk run agent.ts",
+    "deploy:cloudrun": "scripts/deploy-cloudrun.sh public",
+    "deploy:cloudrun:private": "scripts/deploy-cloudrun.sh private",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [
+    "adk",
+    "gemini",
+    "agent",
+    "image-generation",
+    "product-visualization"
+  ],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@google/adk": "0.4.0",
+    "@google/adk-devtools": "0.4.0",
+    "@google/genai": "1.50.0",
+    "pngjs": "7.0.0",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@types/pngjs": "6.0.5"
+  }
+}

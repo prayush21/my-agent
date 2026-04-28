@@ -29,9 +29,13 @@ const IMAGE_GEN_MODEL = "imagen-4.0-generate-001"; // Valid model for generateIm
 const IMAGE_EDIT_MODEL = "imagen-3.0-capability-001"; // Vertex-only editImage model
 const GEMINI_IMAGE_EDIT_MODEL =
   process.env.GEMINI_IMAGE_EDIT_MODEL ?? "gemini-3.1-flash-image-preview";
-const USE_VERTEX_AI =
-  process.env.GOOGLE_GENAI_USE_VERTEX === "1" ||
-  process.env.GOOGLE_GENAI_USE_VERTEX === "true";
+const useVertexFlagRaw =
+  process.env.GOOGLE_GENAI_USE_VERTEX ??
+  process.env.GOOGLE_GENAI_USE_VERTEXAI ??
+  process.env.USE_VERTEX_AI;
+const vertexRequested =
+  typeof useVertexFlagRaw === "string" &&
+  ["1", "true", "yes", "on"].includes(useVertexFlagRaw.toLowerCase());
 const vertexProject =
   process.env.GOOGLE_CLOUD_PROJECT ?? process.env.VERTEX_PROJECT_ID;
 const vertexLocation =
@@ -39,17 +43,27 @@ const vertexLocation =
   process.env.VERTEX_LOCATION ??
   "us-central1";
 const apiKey = process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY;
-const genaiClient = USE_VERTEX_AI
-  ? vertexProject
-    ? new GoogleGenAI({
-        vertexai: true,
-        project: vertexProject,
-        location: vertexLocation,
-      })
-    : null
+const USE_VERTEX_AI = vertexRequested && Boolean(vertexProject);
+const imageBackend = USE_VERTEX_AI
+  ? "vertex-ai"
   : apiKey
-    ? new GoogleGenAI({ apiKey })
-    : null;
+    ? "google-ai-api-key"
+    : vertexRequested
+      ? "vertex-ai-misconfigured"
+      : "unconfigured";
+const imageBackendWarning =
+  vertexRequested && !vertexProject && apiKey
+    ? "Vertex AI was requested, but GOOGLE_CLOUD_PROJECT/VERTEX_PROJECT_ID is missing; using GEMINI_API_KEY/GOOGLE_API_KEY instead."
+    : undefined;
+const vertexGenaiClient = USE_VERTEX_AI
+  ? new GoogleGenAI({
+      vertexai: true,
+      project: vertexProject,
+      location: vertexLocation,
+    })
+  : null;
+const apiKeyGenaiClient = apiKey ? new GoogleGenAI({ apiKey }) : null;
+const genaiClient = vertexGenaiClient ?? apiKeyGenaiClient;
 // Generate deterministic, non-empty mock PNGs so artifacts are always viewable.
 const createMockPngBase64 = (prompt: string): string => {
   const width = 512;
@@ -316,16 +330,16 @@ const analyzeImagePart = async (
               "6) Any obvious visual defects that should trigger regeneration",
               "Focus only on what is visually observable in the image.",
             ].join("\n")
-        : [
-            "Analyze this texture/material reference image for an image-generation pipeline.",
-            "Return concise, production-usable notes covering:",
-            "1) Material category",
-            "2) Pattern direction and scale",
-            "3) Surface roughness, gloss/matte behavior",
-            "4) Dominant and secondary tones",
-            "5) Constraints to preserve in generated renders",
-            "Keep it factual and avoid speculation.",
-          ].join("\n");
+          : [
+              "Analyze this texture/material reference image for an image-generation pipeline.",
+              "Return concise, production-usable notes covering:",
+              "1) Material category",
+              "2) Pattern direction and scale",
+              "3) Surface roughness, gloss/matte behavior",
+              "4) Dominant and secondary tones",
+              "5) Constraints to preserve in generated renders",
+              "Keep it factual and avoid speculation.",
+            ].join("\n");
 
   const imagePart: Part = part.inlineData
     ? {
@@ -725,6 +739,8 @@ const generateProductImage = new FunctionTool({
 
     let base64Data: string | undefined;
     let modelUsed = IMAGE_GEN_MODEL;
+    let backendUsed = imageBackend;
+    let backendWarning = imageBackendWarning;
     let generationError: string | undefined;
 
     const environmentRef = await loadImageFromArtifactUri(
@@ -778,6 +794,110 @@ const generateProductImage = new FunctionTool({
       effectiveTextureImageUri,
     );
 
+    const requestGeneratedImage = async (
+      client: GoogleGenAI,
+      useVertexBackend: boolean,
+    ): Promise<{ base64Data: string; modelUsed: string }> => {
+      const response =
+        referenceImages.length > 0
+          ? useVertexBackend
+            ? await client.models.editImage({
+                model: IMAGE_EDIT_MODEL,
+                prompt: effectivePrompt,
+                referenceImages,
+              })
+            : await client.models.generateContent({
+                model: GEMINI_IMAGE_EDIT_MODEL,
+                contents: [
+                  {
+                    role: "user",
+                    parts: [
+                      {
+                        text: "Use the provided reference images to produce a single edited output image. Preserve the room/background structure and place the product naturally according to the prompt.",
+                      },
+                      ...(environmentRef?.imageBytes
+                        ? [
+                            {
+                              text: "Reference image 1 (environment / room):",
+                            },
+                            {
+                              inlineData: {
+                                data: environmentRef.imageBytes,
+                                mimeType:
+                                  environmentRef.mimeType ?? "image/png",
+                              },
+                            },
+                          ]
+                        : []),
+                      ...(productRef?.imageBytes
+                        ? [
+                            { text: "Reference image 2 (product):" },
+                            {
+                              inlineData: {
+                                data: productRef.imageBytes,
+                                mimeType: productRef.mimeType ?? "image/png",
+                              },
+                            },
+                          ]
+                        : []),
+                      ...(textureRef?.imageBytes
+                        ? [
+                            {
+                              text: "Reference image 3 (texture/material, optional):",
+                            },
+                            {
+                              inlineData: {
+                                data: textureRef.imageBytes,
+                                mimeType: textureRef.mimeType ?? "image/png",
+                              },
+                            },
+                          ]
+                        : []),
+                      {
+                        text: `Editing task:\n${effectivePrompt}`,
+                      },
+                    ],
+                  },
+                ],
+                config: {
+                  responseModalities: ["TEXT", "IMAGE"],
+                },
+              })
+          : await client.models.generateImages({
+              model: IMAGE_GEN_MODEL,
+              prompt: effectivePrompt,
+            });
+
+      const modelUsedForRequest =
+        referenceImages.length > 0
+          ? useVertexBackend
+            ? `${IMAGE_EDIT_MODEL} (editImage)`
+            : `${GEMINI_IMAGE_EDIT_MODEL} (generateContent image-edit)`
+          : IMAGE_GEN_MODEL;
+
+      let imageBytes: string | undefined;
+      if ("generatedImages" in response) {
+        imageBytes = response.generatedImages?.[0]?.image?.imageBytes;
+      } else {
+        const contentResponse = response as {
+          candidates?: Array<{ content?: Content }>;
+        };
+        const contentParts =
+          contentResponse.candidates
+            ?.flatMap((candidate) => candidate.content?.parts ?? [])
+            .filter(Boolean) ?? [];
+        imageBytes = contentParts.find((part: Part) =>
+          Boolean(part.inlineData?.data),
+        )?.inlineData?.data;
+      }
+
+      if (!imageBytes) {
+        throw new Error("No image bytes returned from image generation API.");
+      }
+
+      return { base64Data: imageBytes, modelUsed: modelUsedForRequest };
+    };
+
     if (genaiClient) {
       try {
         if (hasExpectedReferences && referenceImages.length === 0) {
@@ -786,113 +906,47 @@ const generateProductImage = new FunctionTool({
           );
         }
 
-        const response =
-          referenceImages.length > 0
-            ? USE_VERTEX_AI
-              ? await genaiClient.models.editImage({
-                  model: IMAGE_EDIT_MODEL,
-                  prompt: effectivePrompt,
-                  referenceImages,
-                })
-              : await genaiClient.models.generateContent({
-                  model: GEMINI_IMAGE_EDIT_MODEL,
-                  contents: [
-                    {
-                      role: "user",
-                      parts: [
-                        {
-                          text: "Use the provided reference images to produce a single edited output image. Preserve the room/background structure and place the product naturally according to the prompt.",
-                        },
-                        ...(environmentRef?.imageBytes
-                          ? [
-                              {
-                                text: "Reference image 1 (environment / room):",
-                              },
-                              {
-                                inlineData: {
-                                  data: environmentRef.imageBytes,
-                                  mimeType:
-                                    environmentRef.mimeType ?? "image/png",
-                                },
-                              },
-                            ]
-                          : []),
-                        ...(productRef?.imageBytes
-                          ? [
-                              { text: "Reference image 2 (product):" },
-                              {
-                                inlineData: {
-                                  data: productRef.imageBytes,
-                                  mimeType: productRef.mimeType ?? "image/png",
-                                },
-                              },
-                            ]
-                          : []),
-                        ...(textureRef?.imageBytes
-                          ? [
-                              {
-                                text: "Reference image 3 (texture/material, optional):",
-                              },
-                              {
-                                inlineData: {
-                                  data: textureRef.imageBytes,
-                                  mimeType: textureRef.mimeType ?? "image/png",
-                                },
-                              },
-                            ]
-                          : []),
-                        {
-                          text: `Editing task:\n${effectivePrompt}`,
-                        },
-                      ],
-                    },
-                  ],
-                  config: {
-                    responseModalities: ["TEXT", "IMAGE"],
-                  },
-                })
-            : await genaiClient.models.generateImages({
-                model: IMAGE_GEN_MODEL,
-                prompt: effectivePrompt,
-              });
-
-        modelUsed =
-          referenceImages.length > 0
-            ? USE_VERTEX_AI
-              ? `${IMAGE_EDIT_MODEL} (editImage)`
-              : `${GEMINI_IMAGE_EDIT_MODEL} (generateContent image-edit)`
-            : IMAGE_GEN_MODEL;
-
-        if ("generatedImages" in response) {
-          base64Data = response.generatedImages?.[0]?.image?.imageBytes;
-        } else {
-          const contentResponse = response as {
-            candidates?: Array<{ content?: Content }>;
-          };
-          const contentParts =
-            contentResponse.candidates
-              ?.flatMap((candidate) => candidate.content?.parts ?? [])
-              .filter(Boolean) ?? [];
-          base64Data = contentParts.find((part: Part) =>
-            Boolean(part.inlineData?.data),
-          )?.inlineData?.data;
-        }
-
-        if (!base64Data) {
-          throw new Error("No image bytes returned from image generation API.");
-        }
+        const generated = await requestGeneratedImage(genaiClient, USE_VERTEX_AI);
+        base64Data = generated.base64Data;
+        modelUsed = generated.modelUsed;
       } catch (err) {
-        modelUsed = "mock-png";
         generationError = err instanceof Error ? err.message : String(err);
-        console.error(
-          "Image generation API failed; falling back to mock PNG",
-          err,
-        );
+        if (USE_VERTEX_AI && apiKeyGenaiClient) {
+          try {
+            const generated = await requestGeneratedImage(
+              apiKeyGenaiClient,
+              false,
+            );
+            base64Data = generated.base64Data;
+            modelUsed = generated.modelUsed;
+            backendUsed = "google-ai-api-key";
+            backendWarning =
+              `Vertex AI image generation failed; retried successfully with GEMINI_API_KEY/GOOGLE_API_KEY. Vertex error: ${generationError}`;
+            generationError = undefined;
+          } catch (apiKeyErr) {
+            modelUsed = "mock-png";
+            generationError =
+              apiKeyErr instanceof Error
+                ? `Vertex AI failed: ${generationError}; API key fallback failed: ${apiKeyErr.message}`
+                : `Vertex AI failed: ${generationError}; API key fallback failed: ${String(apiKeyErr)}`;
+            console.error(
+              "Image generation API failed; falling back to mock PNG",
+              apiKeyErr,
+            );
+          }
+        } else {
+          modelUsed = "mock-png";
+          console.error(
+            "Image generation API failed; falling back to mock PNG",
+            err,
+          );
+        }
       }
     } else {
-      generationError = USE_VERTEX_AI
-        ? "Vertex AI mode enabled, but GOOGLE_CLOUD_PROJECT (or VERTEX_PROJECT_ID) is not configured."
-        : "No API client configured. Set GEMINI_API_KEY or GOOGLE_API_KEY.";
+      generationError =
+        imageBackend === "vertex-ai-misconfigured"
+          ? "Vertex AI mode is enabled, but GOOGLE_CLOUD_PROJECT (or VERTEX_PROJECT_ID) is not configured, and no GEMINI_API_KEY/GOOGLE_API_KEY fallback is available."
+          : "No API client configured. Set GEMINI_API_KEY or GOOGLE_API_KEY.";
     }
 
     if (!base64Data) {
@@ -970,6 +1024,8 @@ const generateProductImage = new FunctionTool({
         resolution: "1024x1024",
         format: "PNG",
         model_used: modelUsed,
+        backend: backendUsed,
+        backend_warning: backendWarning,
         window_placement_enforced: enforceWindowPlacement,
       },
       fallback_used: modelUsed === "mock-png",
